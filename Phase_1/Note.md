@@ -198,3 +198,4 @@ __________________________________________________________________________
 - 1. FD Table để tiến trình kiểm soát đối tượng I/O liên quan tiến trình . OFD là trung gian , là thông tin thật của FD trên VAS , nơi các FD trỏ vào và tương tác , tầng cuối là bản thể . Vì có 2 FD trỏ tới cùng 1 OFD nên count = 2 mà đóng ở tiến trình con thì count = 1 vẫn còn pipe_write
 - 3. cmd1 nhận SIGPIPE do kernel gửi và mặc định thông thường là chấm dứt tiến trình
 - 4. Vì trong trường hợp đa tác tử thì 2 thao tác trên không atomic tức có thể có lệnh chèn vào gây ra việc tiến trình con sẽ thừa kế fd nó không nên thừa kế
+
