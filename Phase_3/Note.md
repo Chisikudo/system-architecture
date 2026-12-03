@@ -146,3 +146,23 @@ ________________________________________________________________________________
 - Tình trạng các thread tranh dành tài nguyên vô thời hạn . Vậy làm sao để ngăn chặn deadlock và làm sao xử lý khi gặp deadlock
 - Taị sao deadlock xảy ra ? Có 2 nguyên nhấn lớn : Tính phụ thuộc chéo , đặc biệt trong cách hệ thống lớn và khi xét đến Encapsulation , tức ta chỉ cho người dùng interface còn implem là blackbox thì nếu thiết kế tính phụ thuộc tệ có thể gây ra xung đột 
 - Vậy những yếu tố tối thiểu nào để nhận ra deadlock : Mutex (hiển nhiên) ; thread giữ và chờ tài nguyên ; không có cơ chế thu hồi tài nguyên cưỡng chế ; tất cả kết hợp trong 1 vòng khép kín 
+- Có 4 hướng xử lý deadlock phổ thông sau : 
+
+- **Prevention** : Thiết kế thứ tự đạt lock không tạo thành vòng lặp
++ Total Order : Quy định thứ tự cố định khi đoạt lock
++ Partial Order : Thiết kế 1 quy định tổng quát với hệ thống lớn khá là dở , nên bạn chỉ xác định thứ tự của các lock có quan hệ phụ thuộc (giống TOPO nhiều tplt)
++ Vấn đề : Thiết kế quy định tốt khó đòi hỏi kiến thức , kinh nghiệm  ; Dev có thể vi phạm quy định 
++ hold-and-wait : Dùng 1 biến lock prevention cho việc đoạt lock (lock cho lock :) Hạn chế rất rõ ràng : đóng gói chỉ nên cung cấp interface chứ chi tiết kỹ thuật cho việc này , và tốn thời gian
++ no-preemption : Trong 1 thao tác nếu đoạt lock không thành , nhả cách lock đã đạt được từ đầu thao tác 
++ mutal loại trừ : Loại bỏ nhu cầu mutal-exclusion ngay từ ban đầu . Có 2 hướng tiếp cận là :
+    + lock-free : Không cần khóa cụ thể , chỉ cần đảm bảo ít nhất 1 luồng tiến triển
+    + wait-free : lock-free nhưng đảm bảo mọi thao tác hoàn thành trong số bước hữu hạn
+    (tạm hiểu khóa cụ thể ở đây là khóa truyền thống kiểu 1 biến lock)
+Ví dụ : Dùng CAS hoặc LL/SC
+
+- **Avoding (Thông qua lập lịch)** : Ta có thể né tránh deadlock nếu như có thông tin các lock mà CPU sẽ sử dụng , khi đó 1 lịch thông minh có thể thiết kế thứ tự chạy không gây ra deadlock . Vấn đề là : Hy sinh hiệu năng , để đảm bảo an toàn đôi khi lịch không được lắp kín dù thực tế chạy vẫn an toàn -> Phương pháp rất hạn chế 
+
+- **Detect & Recover** : Thay vì ngăn chặn deadlock , ta tìm 1 phương pháp để phát hiện và xử lý . Ví dụ : 1 hệ thống thương mại mà bạn biết nó chỉ xảy ra deadlock 1 lần vào đầu năm ngày 1/1 . Vậy làm thế nào để phát hiện và xử lý :
++ Phát hiện : Một bộ công cụ phát hiện deadlock chạy định kỳ ; sơ đồ tài nguyên ; kiểm tra chu trình
++ Xác định : Nếu các điều kiện thõa mãn thì OS cần xác định đúng phạm vi đối tượng deadlock
++ Khôi phục : Khởi động lại 
