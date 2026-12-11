@@ -166,3 +166,5 @@ Ví dụ : Dùng CAS hoặc LL/SC
 + Phát hiện : Một bộ công cụ phát hiện deadlock chạy định kỳ ; sơ đồ tài nguyên ; kiểm tra chu trình
 + Xác định : Nếu các điều kiện thõa mãn thì OS cần xác định đúng phạm vi đối tượng deadlock
 + Khôi phục : Khởi động lại 
+
+## Lab 3.1 :  Bài tập thực hành OOP 

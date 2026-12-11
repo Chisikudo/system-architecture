@@ -1,242 +1,171 @@
-# Phase 3 — Concurrency Invariants, Communication Protocols & Contention
+# Phase 3 — Concurrency & TCP Framing
 
-> **Ngân sách:** 75 giờ = 20 giờ đọc và mô hình hóa + 18 giờ lab + 25 giờ project và ADR + 12 giờ Exit Gate.
-> **Lịch theo curriculum:** 23/11–10/12/2026.
-> **Phạm vi:** [curriculum.md](../curriculum.md), mục 6–8.
+## 1. Mục tiêu
 
-## 1. Mục tiêu và cách sử dụng
+Hiểu và tự triển khai bằng C++ hai phần cốt lõi rồi ghép thành một chương trình hoàn chỉnh:
+1. **Concurrency**: bảo vệ shared state bằng `mutex`, phối hợp thread bằng `condition_variable`, tránh deadlock ➔ tự viết `BoundedQueue`.
+2. **TCP Framing**: hiểu bản chất byte-stream của TCP, xử lý partial `send`/`recv` và EOF ➔ tự viết length-prefixed framer.
+3. **Tích hợp (Project 3)**: nối lại thành luồng `TCP Client -> Server (Framer) -> BoundedQueue -> Worker Threads` và dừng sạch (clean shutdown).
 
-Xây một pipeline C++ nhận byte từ TCP, ghép thành message và chuyển qua bounded queue cho worker xử lý. Với mỗi bước, xác định ai sở hữu state, invariant nào cần giữ và thread chờ điều kiện gì. Đọc cơ chế rồi làm lab tương ứng ở mục 9.
+## 2. Nguồn đọc
 
-### Kiến thức kế thừa cần kiểm tra nhanh
-
-| Từ Phase trước | Dùng ở Phase 3 |
-| --- | --- |
-| Process, VAS, FD và RAII | Phân biệt chia sẻ bộ nhớ với cô lập process; quản lý socket và vòng đời thread |
-| Blocking và EOF trên pipe | Suy luận về chờ dữ liệu, chờ chỗ trống và kết thúc stream |
-| Cache line, locality, giới hạn băng thông | Đặt giả thuyết về contention và false sharing |
-| Đo thời gian, warm-up và biến động giữa các lần chạy | Tách kiểm tra correctness khỏi benchmark |
-
-## 2. Phạm vi và nguồn đọc
-
-### 2.1. Nguồn đọc
-
-| Nguồn | Phần cần đọc |
-| --- | --- |
-| [OSTEP Ch. 28 — Locks](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf) | 28.1, 28.2 và 28.4. Nắm critical section, lý do cần mutual exclusion và tiêu chí đánh giá lock. |
-| [OSTEP Ch. 30 — Condition Variables](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-cv.pdf) | 30.1–30.2. Lần theo các bản producer–consumer sai và bản sửa. |
-| [Beej Ch. 5 — System Calls or Bust](https://beej.us/guide/bgnet/html/split/system-calls-or-bust.html) | 5.1–5.9 để nắm vòng đời socket và các syscall chính. |
-| [Beej Ch. 6 — Client-Server Background](https://beej.us/guide/bgnet/html/split/client-server-background.html) | 6.1–6.2 về stream server/client. |
-| [Beej 7.4 và 7.6](https://beej.us/guide/bgnet/html/split/slightly-advanced-techniques.html) | Đọc thêm hai mục về partial send và framing cho Project 3. |
-| [OSTEP 32.3 — Deadlock Bugs](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-bugs.pdf) | Tra bốn điều kiện deadlock và lock ordering khi làm Lab 3.3. |
-
-### 2.2. Tra cứu khi triển khai
-
-- C++ working draft: [data races](https://eel.is/c++draft/intro.races), [mutex](https://eel.is/c++draft/thread.mutex.requirements), [condition_variable](https://eel.is/c++draft/thread.condition.condvar), [thread::join](https://eel.is/c++draft/thread.thread.member). Dùng tên clause; số chương có thể khác giữa các bản chuẩn.
-- Linux man-pages: [recv(2)](https://man7.org/linux/man-pages/man2/recv.2.html) và [send(2)](https://man7.org/linux/man-pages/man2/send.2.html).
-- [LLVM — ThreadSanitizer](https://clang.llvm.org/docs/ThreadSanitizer.html): cách build và đọc báo cáo data race.
-
-**Ngoài phạm vi:** lock-free structures, `memory_order_*` nâng cao, semaphore internals, tự cài futex, work-stealing, raw sockets, sửa IP/TCP headers và xây server dùng epoll. Event loop chỉ cần hiểu để so sánh mô hình.
-
-## 3. Phân bổ 75 giờ
-
-| Khối | Giờ | Công việc | Đầu ra |
-| --- | ---: | --- | --- |
-| Đọc và mô hình hóa | 20 | 3h mô hình thực thi; 6h shared state và locks; 5h CV và queue; 6h sockets và framing | Sơ đồ ownership, bảng invariant, contract I/O |
-| Lab | 18 | Sáu lab, mỗi lab 3h, tại mục 9 | Chương trình nhỏ và ghi nhận Build → Break → Observe → Fix |
-| Project và ADR | 25 | Các mốc tích hợp tại mục 10 | Pipeline hoàn chỉnh và bằng chứng kiểm chứng |
-| Exit Gate độc lập | 12 | Giải thích 2h; sửa code 3h; dự đoán/đo 3h; phân tích lỗi và quyết định 4h | Tự bảo vệ được thiết kế |
-| **Tổng** | **75** | | |
-
-Trình tự đề xuất: mục 4–5 → Lab 3.1 → mục 6 → Lab 3.2–3.3 → mục 7 → Lab 3.4 → mục 8 → Lab 3.5–3.6 → project → Exit Gate. Thời gian lab không tính lại vào 25 giờ project.
-
-## 4. Chọn mô hình thực thi từ bài toán
-
-| Mô hình | Ownership và failure boundary | Chi phí/rủi ro cần cân nhắc | Khi nào đáng thử |
-| --- | --- | --- | --- |
-| Process | Address space riêng; giao tiếp qua IPC | Truyền dữ liệu, giám sát và thu dọn process | Cần cô lập lỗi hoặc đặc quyền |
-| Thread | Heap/data dùng chung; stack thực thi riêng | Đồng bộ, shared-state corruption, lifecycle | Cần chia việc trong cùng process |
-| Event loop | Handler xử lý sự kiện; có thể tập trung state vào một thread | Một handler chặn lâu sẽ giữ các việc khác; cần quản lý state qua nhiều sự kiện | Nhiều hoạt động chờ I/O, handler ngắn |
-
-Khi chọn mô hình, cân nhắc số kết nối, lượng tính toán và mức cô lập cần thiết.
-
-## 5. Shared state, invariant và mutex
-
-### 5.1. Phân biệt hai loại vấn đề
-
-Trong C++, các truy cập xung đột giữa thread, ít nhất một truy cập không atomic và không có quan hệ happens-before thích hợp, có thể tạo **data race**, dẫn tới undefined behavior. **Race condition** rộng hơn: kết quả logic sai do thứ tự thực thi, kể cả khi từng truy cập riêng đã đồng bộ. `volatile` không thay mutex để đồng bộ thread. Nguồn semantics: [C++ — intro.races](https://eel.is/c++draft/intro.races).
-
-Giả sử `size()` và `enqueue()` khóa riêng, còn `enqueue()` không kiểm tra capacity. Hai producer có thể cùng thấy còn một chỗ rồi lần lượt enqueue, làm queue vượt `K`. Kiểm tra và cập nhật phải nằm trong cùng critical section.
-
-### 5.2. Bắt đầu bằng bảng invariant
-
-| State | Invariant/ownership |
-| --- | --- |
-| Container và capacity | `0 <= size <= K`; capacity cố định, `K > 0` |
-| `closed` | Ban đầu false, chỉ chuyển sang true; cùng mutex với container |
-| Message trong queue | Đã nhận đủ frame và đã chuyển ownership cho queue |
-| Message đã pop | Worker giữ riêng; xử lý ngoài queue mutex |
-| Kết quả worker | Mỗi worker ghi vào vùng riêng; coordinator đọc sau join |
-
-Mutex giúp đồng bộ các truy cập tuân theo cùng giao thức khóa; nó không tự biết invariant nghiệp vụ. Khi một update đi qua trạng thái trung gian, các reader liên quan cũng phải tuân thủ giao thức đó. Tham khảo [C++ — mutex requirements](https://eel.is/c++draft/thread.mutex.requirements).
-
-Dùng RAII cho lock. Trước mỗi critical section, tự trả lời: **đang bảo vệ quan hệ nào giữa các dữ liệu và thời điểm nào operation có hiệu lực?** Không giữ queue mutex trong lúc xử lý task hoặc chờ socket.
-
-### 5.3. Contention và false sharing
-
-Đặt hai giả thuyết riêng:
-
-- **Contention:** nhiều worker cần cùng một lock hoặc cùng tài nguyên; tăng worker có thể chỉ tăng thời gian chờ.
-- **False sharing:** các state độc lập về logic có thể nằm trên cùng cache line; các core ghi chúng vẫn có thể gây lưu lượng coherence.
-
-Nối lại với mô hình cache đã học ở Phase 2; chưa cần học giao thức MESI chi tiết. Phân biệt bằng thiết kế thí nghiệm: trước hết kiểm tra phạm vi lock; sau đó mới xét bố trí dữ liệu. Không kết luận false sharing chỉ từ một lần chạy chậm.
-
-## 6. Condition variable: chờ một điều kiện của state
-
-`wait(lock)` nhả mutex và bắt đầu chờ như một thao tác nguyên tử; khi trả về đã lấy lại mutex. Nó có thể tỉnh do notification hoặc spuriously. Overload có predicate tương đương `while (!pred()) wait(lock)`. Notification không lưu một “vé” cho thread đến sau. Nguồn: [C++ — condition_variable](https://eel.is/c++draft/thread.condition.condvar).
-
-Áp dụng vào contract đề xuất:
-
-| Operation | Predicate để hết chờ | Việc phải quyết định dưới lock |
+| Nguồn | Phần cần đọc | Dùng cho |
 | --- | --- | --- |
-| `push` | `closed || size < K` | Nếu closed thì từ chối; nếu không thì enqueue |
-| `pop` | `closed || !empty` | Nếu còn item thì lấy; nếu closed và empty thì kết thúc |
+| [OSTEP Ch. 28 — Locks](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf) | 28.1, 28.2, 28.4 | Critical section, mutual exclusion |
+| [OSTEP Ch. 30 — Condition Variables](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-cv.pdf) | 30.1–30.2 | Producer–consumer, `while` predicate, 2 CV |
+| [OSTEP Ch. 32.3 — Deadlock Bugs](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-bugs.pdf) | 32.3 | 4 điều kiện deadlock, lock ordering |
+| [Beej Ch. 5–6](https://beej.us/guide/bgnet/html/split/system-calls-or-bust.html) | 5.1–5.9, 6.1–6.2 | Vòng đời TCP socket (`socket`, `bind`, `listen`, `accept`, `connect`) |
+| [Beej 7.4 & 7.6](https://beej.us/guide/bgnet/html/split/slightly-advanced-techniques.html) | 7.4, 7.6 | Partial `send`/`recv`, serialization và framing |
+| Linux man-pages | `recv(2)`, `send(2)` | Giá trị trả về (`>0`, `0`, `-1`) và `errno` |
 
-Sau push thành công, đánh thức consumer qua `not_empty`; sau pop thành công, đánh thức producer qua `not_full`. Khi close, đánh thức tất cả trên cả hai CV. State thay đổi dưới mutex; có thể notify sau khi nhả mutex.
+**Ngoài phạm vi Phase 3:** lock-free, `memory_order_*`, tự viết futex/semaphore, `epoll`/event loop, raw sockets, benchmark hiệu năng hay cache/false sharing.
 
-Nếu hai consumer cùng tỉnh và một consumer lấy item trước, consumer còn lại sẽ thấy queue rỗng khi lấy lại mutex. Hãy lần theo lịch này trong Lab 3.2.
+---
 
-## 7. Bounded queue và worker lifecycle
+## 3. Concurrency: Shared State, Condition Variable & Deadlock
 
-### 7.1. Contract của queue
+### 3.1. Data race vs Race condition
+- **Data race**: nhiều thread cùng truy cập một vùng nhớ, ít nhất một bên ghi, và không có đồng bộ ➔ undefined behavior trong C++.
+- **Race condition**: kết quả logic sai do thứ tự xen kẽ giữa các thread, kể cả khi từng thao tác nhỏ đều có lock (ví dụ: khóa để check `size() < K`, nhả khóa, rồi khóa lại để `push()` ➔ hai producer cùng vượt qua check làm queue vượt `K`).
+- **Quy tắc dùng mutex**: mutex bảo vệ **quan hệ (invariant)** giữa các biến dùng chung, không chỉ bảo vệ từng dòng truy cập lẻ. Kiểm tra điều kiện và cập nhật state phải nằm trong cùng một critical section; không giữ mutex khi đang chờ I/O hoặc đang xử lý task của worker.
 
-- `push(std::string&& message) -> bool` chờ khi đầy. Nếu queue đã đóng, trả `false`. Caller giữ nguyên message và chịu trách nhiệm giải phóng. Khi enqueue thành công, queue nhận ownership và trả `true`. Nhận `std::string&&` để `push(std::move(msg))` chỉ thực sự move khỏi `msg` ở bước enqueue, sau khi kiểm tra `closed` và có chỗ dưới mutex.
-- `pop() -> optional<message>` chờ khi rỗng. Trả item nếu còn, hoặc `nullopt` khi queue đã đóng và hết item.
-- `close()` chuyển sang trạng thái đóng, từ chối push mới và để worker drain item đã nhận. Gọi lại vẫn an toàn.
+### 3.2. Condition Variable & Bounded Queue
+- `cv.wait(lock, pred)` nhả `lock` và ngủ một cách nguyên tử; khi tỉnh dậy (do `notify` hoặc spurious wakeup) nó tự lấy lại `lock` và kiểm tra lại `pred` trong vòng lặp `while`.
+- Với `BoundedQueue` dung lượng `K` (dùng 1 `mutex`, 2 CV `not_full` và `not_empty`, cùng cờ `closed`):
+  - `push(msg)`: chờ trên `not_full` tới khi `closed || size < K`. Nếu `closed` thì trả `false`; ngược lại thêm vào queue và `not_empty.notify_one()`.
+  - `pop()`: chờ trên `not_empty` tới khi `closed || !empty`. Nếu còn phần tử thì lấy ra và `not_full.notify_one()`; nếu `closed && empty` thì trả `std::nullopt` để worker biết mà thoát.
+  - `close()`: dưới mutex đặt `closed = true`, rồi gọi `notify_all()` trên cả `not_full` và `not_empty` để mọi thread đang chờ đều tỉnh và thoát sạch.
 
-### 7.2. Queue đầy và backpressure
+### 3.3. Deadlock Bugs
+- **Vì sao hay gặp trong thực tế**: phụ thuộc chéo giữa các module và tính đóng gói (**encapsulation**) — một hàm gọi hàm khác mà không biết bên trong nó đang khóa mutex nào.
+- **4 điều kiện xảy ra deadlock** (phải thỏa đủ cả 4):
+  1. **Mutual exclusion**: tài nguyên chỉ thuộc về 1 thread tại một thời điểm.
+  2. **Hold-and-wait**: thread đang giữ ít nhất 1 lock trong khi chờ lấy thêm lock khác.
+  3. **No preemption**: không thể cưỡng chế thu hồi lock từ thread đang giữ.
+  4. **Circular wait**: tồn tại vòng chờ khép kín (`T1` giữ `A` chờ `B`, `T2` giữ `B` chờ `A`).
+- **4 hướng phá điều kiện (Prevention)**:
+  - **Phá Circular Wait — Lock Ordering** *(dùng nhiều nhất)*: quy ước thứ tự khóa cố định (total order cho lock cố định, partial order cho nhóm lock liên quan; với 2 object cùng kiểu như `transfer(a, b)`, sắp xếp theo địa chỉ con trỏ `&a < &b`).
+  - **Phá Hold-and-Wait**: khóa nhiều mutex cùng lúc (trong C++17+ dùng `std::scoped_lock(m1, m2)`). Nhược điểm: khó áp dụng khi lock bị ẩn sau nhiều lớp encapsulation.
+  - **Phá No Preemption**: dùng `try_lock()` — nếu không lấy được lock thứ hai thì nhả lock thứ nhất rồi thử lại. Nhược điểm: có nguy cơ **livelock** (hai thread liên tục nhả và thử lại mà không bên nào tiến triển).
+  - **Phá Mutual Exclusion**: bỏ lock hoàn toàn bằng thao tác atomic (lock-free / wait-free) — chỉ hiểu khái niệm ở Phase 3, không tự triển khai cấu trúc lock-free.
+- **Hai chiến lược khác**: **Avoidance** (lập lịch biết trước thứ tự lock — kém thực tế vì giảm song song) và **Detect & Recover** (phát hiện chu trình trên đồ thị chờ rồi rollback/khởi động lại — thường dùng trong database).
+- **Các kiểu deadlock thường gặp ngoài bài toán 2 mutex (AB-BA)**:
+  - **Self-deadlock**: một thread khóa cùng một `std::mutex` (non-recursive) 2 lần liên tiếp (thường do hàm public gọi chéo sang một hàm public khác của cùng class).
+  - **Join-while-holding-lock**: thread chính giữ queue mutex rồi gọi `worker.join()`, trong khi worker cần chính mutex đó để `pop()` và thoát. Luôn nhả mutex và gọi `close()` trước khi `join()`.
+  - **CV hang (deadlock logic)**: producer/consumer chờ trên `condition_variable` nhưng thiếu `notify_all()` khi `close()` hoặc dùng `notify_one()` sai chỗ khiến một thread ngủ vĩnh viễn.
 
-Project chặn producer khi queue đầy. Nếu input đến nhanh hơn khả năng xử lý, producer sẽ tạm ngừng đọc thêm từ socket. Áp lực có thể lan tới sender sau khi các buffer đầy. Trong ADR, so sánh chi phí chờ của blocking với việc trả lỗi ngay khi dùng reject.
+---
 
-Giới hạn payload của queue là `K * MAX_PAYLOAD`. Khi ước lượng RAM, tính thêm overhead, frame producer đang giữ, task đang chạy và socket buffers.
+## 4. TCP Stream & Protocol Framing
 
-### 7.3. Deadlock
+### 4.1. Vòng đời socket và Partial I/O
+- Server: `socket` ➔ `bind` ➔ `listen` ➔ `accept` (trả về FD riêng cho từng kết nối). Client: `socket` ➔ `connect`.
+- TCP là **dòng byte liên tục**, không có ranh giới gói tin: 1 lần `send()` có thể bị tách thành nhiều lần `recv()`, hoặc nhiều lần `send()` bị gộp vào 1 lần `recv()`.
+- Giá trị trả về của `recv()` khi yêu cầu đọc `> 0` byte:
+  - `> 0`: số byte thực sự đọc được (có thể ít hơn yêu cầu).
+  - `0`: peer đã đóng chiều gửi (EOF).
+  - `-1`: lỗi (nếu `errno == EINTR` thì thử lại).
+- Tương tự, `send()` có thể gửi ít hơn số byte yêu cầu ➔ cần vòng lặp `send_all()` cập nhật offset đến khi gửi đủ.
 
-Với ví dụ hai mutex: T1 giữ A chờ B; T2 giữ B chờ A. Bốn điều kiện cần xét là mutual exclusion, hold-and-wait, no preemption và circular wait. Quy tắc mọi nơi lấy A trước B loại vòng chờ của ví dụ này. Nguồn: [OSTEP 32.3](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-bugs.pdf).
+### 4.2. Length-Prefixed Framing
+Dùng một định dạng đơn giản, cố định để khôi phục đúng message từ dòng byte:
+- **Header**: 4 byte unsigned int (`uint32_t`) theo network byte order (`htonl` / `ntohl`), biểu thị độ dài payload.
+- **Payload**: đúng `length` byte (cho phép rỗng `length == 0` hoặc chứa byte `\0`), có giới hạn trần (ví dụ `MAX_PAYLOAD = 65536`).
+- **Xử lý biên & lỗi**:
+  - `length > MAX_PAYLOAD`: báo lỗi protocol và đóng kết nối **trước khi** cấp phát bộ nhớ.
+  - EOF đúng lúc bắt đầu đọc header (chưa đọc byte nào của frame mới): kết thúc stream bình thường.
+  - EOF rơi vào giữa header hoặc giữa payload: frame bị cắt cụt (truncated) ➔ báo lỗi, không đẩy dữ liệu dở dang vào queue.
 
-Một lỗi lifecycle khác cần tự tìm: coordinator giữ queue mutex rồi gọi join, còn worker cần mutex đó để hoàn tất. Hãy vẽ quan hệ chờ trước khi sửa; chỉ đếm số mutex là chưa đủ để nhận diện mọi deadlock.
+---
 
-## 8. TCP stream và protocol framing
+## 5. Hai Lab Thực Nghiệm (Dùng Thẳng Cho Project 3)
 
-### 8.1. Socket lifecycle
+Làm xong 2 lab này bằng C++ trên Linux/WSL2 là có sẵn 2 khối chính (`BoundedQueue` và `Framer`) để ghép vào Project 3. Khi kiểm tra concurrency, biên dịch kèm TSan: `g++ -std=c++20 -g -O1 -fsanitize=thread -pthread ...`.
 
-Server tạo socket → bind → listen → accept; accept trả connected FD riêng. Client tạo socket rồi connect. Listening FD phục vụ nhận kết nối, còn connected FD phục vụ truyền byte. Một lần send không tạo ranh giới message tương ứng ở recv. Nguồn: [Beej Ch. 5](https://beej.us/guide/bgnet/html/split/system-calls-or-bust.html) và [Ch. 6](https://beej.us/guide/bgnet/html/split/client-server-background.html).
+---
 
-Trên TCP, với yêu cầu đọc số byte dương: `recv > 0` là số byte đã đọc, `recv == 0` là EOF, `recv == -1` là lỗi cần xét errno. Retry khi `EINTR`; EOF giữa frame phải được phân biệt với EOF đúng ranh giới. Nguồn: [recv(2)](https://man7.org/linux/man-pages/man2/recv.2.html).
+### Lab 3.1 — Hàng đợi có giới hạn (`BoundedQueue`)
 
-`send` có thể trả số byte nhỏ hơn yêu cầu; cần cập nhật offset và gửi phần còn lại. Thành công không chứng minh ứng dụng peer đã xử lý message. Trên Linux, có thể dùng `MSG_NOSIGNAL` và vẫn kiểm tra lỗi `EPIPE`. Nguồn: [send(2)](https://man7.org/linux/man-pages/man2/send.2.html).
+**Bài toán:**
+Có 2 thread tạo việc (**producer**) và 2 thread xử lý việc (**consumer**) dùng chung một hàng đợi (`std::queue<std::string>`), giới hạn tối đa `K = 5` phần tử để tránh phình RAM khi producer nhanh hơn consumer.
 
-### 8.2. Format đề xuất cho bài tập
+**Yêu cầu cài đặt:**
+- `push(msg)`: đầy (`size == K`) thì ngủ chờ có chỗ trống; nếu hàng đợi đã đóng thì trả về `false`.
+- `pop()`: rỗng (`size == 0`) thì ngủ chờ có việc; nếu hàng đợi đã đóng **và** rỗng thì trả về `std::nullopt` để consumer thoát vòng lặp.
+- `close()`: đánh dấu đóng và đánh thức toàn bộ thread đang chờ.
 
-| Thành phần | Contract |
-| --- | --- |
-| Header | 4 byte unsigned length theo network byte order (big-endian) |
-| Length | Chỉ số byte của payload, không tính header; không phải số ký tự Unicode |
-| Payload | Từ 0 đến 65.536 byte; cho phép chứa byte NUL |
-| Length vượt trần | Báo protocol error và đóng connection trước khi cấp phát theo length |
-| EOF ngay ranh giới | Kết thúc input bình thường |
-| EOF giữa header/payload | Truncated frame; không enqueue phần dang dở |
+**Kiểm chứng:**
+- Cho 2 producer đẩy tổng cộng N message (ví dụ 10.000), 2 consumer lấy ra xử lý và ghi nhận kết quả.
+- Tổng số message xử lý được phải bằng đúng N, kích thước hàng đợi không bao giờ vượt `K`, mọi thread `join()` sạch và chạy không có cảnh báo dưới `TSan` (`TSAN_OPTIONS=detect_deadlocks=1`).
+- Nếu gặp treo trong lúc code, mở `gdb` gõ `info threads` và `thread apply all bt` để tìm chỗ kẹt.
 
-Đọc đủ 4 byte vào buffer rồi ghép từng byte đã chuyển sang `std::uint32_t` trước khi dịch bit. Có thể dùng `std::memcpy` vào một biến `std::uint32_t` rồi gọi `ntohl`. Tránh ép buffer sang `uint32_t*` rồi dereference vì alignment và quy tắc aliasing. So length với trần ở kiểu unsigned trước khi cấp phát. [Alignment](https://eel.is/c++draft/basic.align) · [Type accessibility](https://eel.is/c++draft/basic.lval)
+---
 
-Dùng `read_exact` để đọc header rồi payload. Khi length bằng 0, phát message rỗng ngay. Cùng một stream có thể được chia khác nhau giữa các lần `recv`, nên dùng nguồn đọc có điều khiển cho các test về framing. [Beej 7.4 và 7.6](https://beej.us/guide/bgnet/html/split/slightly-advanced-techniques.html)
+### Lab 3.2 — Truyền tin nhắn qua TCP (Partial I/O & Framing)
 
-Length prefix cho biết cần đọc bao nhiêu byte và cần có trần. Delimiter tiện cho text, nhưng cũng cần giới hạn frame và quy tắc xử lý delimiter xuất hiện trong payload.
+**Bài toán:**
+Gửi nhiều chuỗi tin nhắn từ Client sang Server qua TCP trên cùng máy (`127.0.0.1`). Vì TCP truyền dòng byte liên tục (không giữ ranh giới tin nhắn), `"hello"` + `"world"` có thể đến thành `"helloworld"` hoặc bị xé thành từng mảnh lẻ.
 
-## 9. Sáu lab thực nghiệm — 18 giờ
+**Yêu cầu cài đặt:**
+- Định dạng mỗi frame: **4 byte đầu** lưu độ dài payload (`uint32_t`, `htonl` / `ntohl`), theo sau là đúng `length` byte nội dung.
+- Tự viết `send_all(fd, buf, n)` và `read_exact(fd, buf, n)`.
+- Giới hạn trần `MAX_PAYLOAD = 65536`: header báo lớn hơn thì từ chối và đóng kết nối **trước khi** cấp phát bộ nhớ.
 
-Mỗi lab ghi giả thuyết, cách tái hiện, bằng chứng và nguyên nhân.
+**Test case cần chạy qua:**
+1. Client gửi 1 tin nhắn thành nhiều mảnh nhỏ (1–3 byte/lần `send`).
+2. Client nối 2 tin nhắn chung 1 buffer rồi gọi `send` đúng 1 lần.
+3. Tin nhắn rỗng (`length = 0`) và tin nhắn có byte `'\0'` ở giữa.
+4. Header giả có `length > MAX_PAYLOAD`.
+5. Client gửi mới được nửa tin nhắn rồi đóng socket (phân biệt với đóng sạch sau khi gửi xong tin cuối).
 
-### Lab 3.1 — Data race và atomicity logic (3h)
+**Đạt khi:** server đọc đúng toàn bộ case hợp lệ, chặn được case lỗi và không crash.
 
-Cho hai thread tăng chung counter. Chạy TSan ở bản thiếu đồng bộ rồi kiểm tra bản dùng mutex đạt `threads * iterations`. Với ví dụ check-then-enqueue ở mục 5, cho hai producer cùng kiểm tra trước khi enqueue và kiểm tra capacity sau khi sửa.
+---
 
-### Lab 3.2 — Predicate và notification (3h)
+## 6. Project 3 — Framed TCP Worker Server (C++)
 
-Dùng buffer một slot, một producer và hai consumer. So sánh bản dùng `if` với predicate loop khi một consumer khác lấy item trước, hoặc khi có notification mà state chưa đổi. Bản đúng giữ invariant đầy/rỗng. Bỏ notify để quan sát lỗi progress.
+Project tích hợp toàn bộ kiến thức Phase 3 (Locks, Condition Variables, Deadlock, TCP Socket và Length-Prefixed Framing), tái sử dụng trực tiếp hai khối đã làm ở Lab 3.1 và Lab 3.2.
 
-### Lab 3.3 — Deadlock và lock ordering (3h)
+### 6.1. Bài toán
+Xây một server TCP nhận chuỗi tác vụ (message) từ client qua dòng byte TCP, điều phối qua hàng đợi có giới hạn (`BoundedQueue`) để nhóm worker thread xử lý song song và thu thập/trả kết quả.
 
-- **GDB** — Cho hai thread khóa mutex đầu theo thứ tự ngược nhau, đồng bộ tại barrier rồi lấy mutex thứ hai. Khi treo, dùng `info threads` và `thread apply all bt` để đối chiếu vòng chờ.
-- **TSan** — Trong bản build có `-fsanitize=thread`, cho hai đường khóa A→B và B→A chạy tuần tự trên cùng hai mutex, bỏ barrier. Chạy với `TSAN_OPTIONS=detect_deadlocks=1` để kiểm tra báo cáo `lock-order-inversion` khi runtime hỗ trợ. TSan quan sát thứ tự khóa đã thực thi, còn GDB cho thấy hai thread đang chờ nhau. [TSan Deadlock Detector](https://github.com/google/sanitizers/wiki/ThreadSanitizerDeadlockDetector)
-- **Sửa** — Cho cả hai đường dùng cùng thứ tự khóa và bỏ barrier giữa hai lần lấy khóa. Xác nhận bản sửa hoàn tất. Dùng timeout nếu chạy bản treo ngoài GDB.
+Vấn đề cốt lõi cần giải quyết:
+- **Ranh giới bản tin trên TCP**: client gửi liên tục, bị xé lẻ hoặc gộp gói ➔ server phải tách đúng từng bản tin và chặn dữ liệu lỗi trước khi đưa vào xử lý.
+- **Lệch tốc độ gửi/xử lý (Backpressure)**: client gửi nhanh hơn worker xử lý ➔ hàng đợi giới hạn `K` phải chặn luồng nhận thay vì để RAM phình vô hạn.
+- **Thực thi song song an toàn**: worker xử lý ngoài khóa của hàng đợi; truy cập trạng thái dùng chung không data race, không deadlock.
+- **Đóng sạch khi hết dữ liệu hoặc gặp lỗi**: xử lý nốt các bản tin hợp lệ đã vào hàng đợi, đánh thức và `join()` hết mọi thread mà không bị treo hay `std::terminate`.
 
-### Lab 3.4 — Phạm vi lock và contention (3h)
+### 6.2. Phạm vi chức năng
+- **TCP & Framing**: nhận dữ liệu theo định dạng `[4-byte length][payload]` (trần `65536` byte), xử lý đúng partial `recv`, frame rỗng (`0` byte), byte `\0`, quá trần (`> 65536`), EOF đúng ranh giới và frame cắt cụt.
+- **Bounded Queue & Worker Pool**: hàng đợi có sức chứa cố định `K` (ví dụ `K = 5`) đồng bộ bằng `mutex` + `condition_variable`; 2–4 worker thread lấy bản tin ra xử lý song song **bên ngoài mutex của hàng đợi**.
+- **Xác nhận kết quả**: mỗi bản tin hợp lệ được xử lý và kiểm tra được tính toàn vẹn (đủ số lượng, đúng nội dung/ID, không mất, không trùng).
+- **Xử lý lỗi & Shutdown**: khi client đóng kết nối sạch hoặc gửi frame lỗi, ngừng đẩy thêm vào hàng đợi, đóng hàng đợi, cho worker xử lý nốt phần hợp lệ còn lại rồi thoát sạch.
 
-So sánh giữ queue lock suốt task với chỉ giữ lock lúc pop. Thử 1, 2 và 4 worker với cùng workload và cùng bản build tối ưu. Kiểm tra output khớp, rồi dùng throughput và thời gian chờ để xác định phần việc bị tuần tự hóa.
+### 6.3. Giới hạn phạm vi (Không làm)
+- Không dùng `epoll` / non-blocking event loop.
+- Không viết giao thức ứng dụng phức tạp (không HTTP, không KV/Redis parser, không lưu đĩa).
+- Không dùng lock-free hay tối ưu benchmark hiệu năng.
 
-### Lab 3.5 — Socket lifecycle và partial I/O (3h)
+### 6.4. Các nhóm thiết kế cần tự quyết định
+Người học tự chọn kiến trúc và cách cài đặt cho 5 vấn đề sau (không có code mẫu):
+1. **Luồng thực thi & Ownership**: tổ chức quan hệ giữa luồng đọc socket, `BoundedQueue`, nhóm worker và nơi chứa kết quả (xử lý 1 kết nối hay nhiều kết nối; ghi nhận kết quả tại server hay gửi phản hồi ngược về client).
+2. **Biên giao thức TCP**: cách phân biệt rạch ròi giữa EOF hợp lệ, frame cắt cụt và header quá trần để không đưa dữ liệu dở dang vào hàng đợi.
+3. **Bất biến hàng đợi & Backpressure**: đảm bảo `0 <= size <= K` ở mọi thời điểm và chứng minh luồng nhận thực sự chờ khi queue đầy.
+4. **Phạm vi khóa & Tránh Deadlock**: giữ lock đủ ngắn để worker chạy song song; đảm bảo thứ tự khóa nếu dùng từ 2 mutex trở lên và không giữ lock trong lúc `join()`.
+5. **Vòng đời Shutdown**: thứ tự đóng kết nối, gọi `close()` trên hàng đợi, drain các bản tin còn lại và `join()` mọi worker (kể cả khi dừng sớm vì frame lỗi).
 
-Gửi chuỗi byte cố định qua TCP loopback rồi đóng chiều gửi. Giới hạn mỗi lần đọc ở 1–3 byte để buộc dữ liệu đi qua nhiều lần đọc. Log giá trị syscall trả về và offset. Kiểm tra dữ liệu khớp với input và vòng đọc kết thúc khi EOF. Nếu TCP chưa trả short send, dùng hàm gửi giả lập chỉ nhận một phần để kiểm tra offset.
+### 6.5. Tiêu chí hoàn thành
+- **Toàn vẹn dữ liệu**: gửi nhiều bản tin (gồm gửi xé lẻ 1–3 byte, gửi gộp nhiều bản tin, bản tin rỗng và chứa `\0`) ➔ tất cả bản tin hợp lệ được xử lý **đúng 1 lần**, khớp hoàn toàn số lượng và nội dung.
+- **Backpressure**: khi làm chậm worker hơn tốc độ gửi của client, kích thước hàng đợi không bao giờ vượt `K` và luồng nhận bị chặn chờ đúng cơ chế.
+- **Biên lỗi**: khi client gửi header `> 65536` hoặc đóng socket giữa chừng ➔ server từ chối trước khi cấp phát bộ nhớ, không đẩy frame cụt vào hàng đợi, không crash và không làm treo worker.
+- **Concurrency sạch**: chạy toàn bộ các kịch bản dưới `TSan` (`TSAN_OPTIONS=detect_deadlocks=1`) không báo data race hay `lock-order-inversion`; mọi thread kết thúc sạch.
 
-### Lab 3.6 — Framing theo nhiều cách chia byte (3h)
+---
 
-Cho framer đọc một stream có hai frame, lần lượt theo từng byte, theo mọi vị trí tách thành hai phần và qua TCP thật. Kiểm tra hai message đúng thứ tự trong framer. Thử thêm EOF giữa header/payload, payload rỗng, byte NUL và length vượt trần.
+## 7. Exit Gate 3
 
-## 10. Project 3 — Framed Protocol & Bounded Worker Queue (25 giờ)
-
-### 10.1. Phạm vi
-
-Prototype dùng **một kết nối loopback**, queue `K = 5` và **2 worker**. I/O producer sở hữu socket và frame đang đọc. Mỗi worker xử lý message ngoài queue mutex và ghi kết quả riêng để coordinator tổng hợp sau join. Gắn ID vào payload thử nghiệm và dùng checksum để đối chiếu kết quả. Hai worker có thể hoàn thành khác thứ tự pop.
-
-### 10.2. Các mốc triển khai
-
-| Mốc | Giờ | Công việc | Điều kiện chuyển bước |
-| --- | ---: | --- | --- |
-| 1 | 3 | Viết protocol contract, ownership và invariant | Quy định rõ length, giới hạn, EOF, close và full queue |
-| 2 | 6 | Hoàn thiện bounded queue và drain shutdown | Đầy/rỗng/close có hành vi xác định; waiter đều thoát |
-| 3 | 5 | Hoàn thiện read_exact, send loop và framer | Qua các trường hợp chia byte, input lỗi |
-| 4 | 5 | Tích hợp loopback TCP → queue → 2 workers | Đúng tập ID/kết quả; xử lý task ngoài queue lock |
-| 5 | 4 | Break-check, TSan và đo overload | Có bằng chứng queue bị giới hạn và producer phải chờ |
-| 6 | 2 | Viết ADR và giải thích kết quả | Quyết định gắn với workload và bằng chứng |
-| **Tổng** | **25** | | |
-
-### 10.3. Kiểm chứng tích hợp
-
-| Tình huống | Kết quả phải xác nhận |
-| --- | --- |
-| Frame hợp lệ, dù chia hoặc gộp giữa các lần đọc | Mỗi ID xuất hiện đúng một lần, checksum khớp |
-| Queue đầy | Producer chờ, size không vượt 5 |
-| Close khi còn waiter hoặc item | Consumer rỗng thoát, producer bị từ chối vẫn giữ nguyên message, item đã nhận được drain |
-| EOF hoặc frame lỗi | Phân biệt EOF đúng ranh giới với frame dở, từ chối length quá trần trước khi cấp phát và dọn worker |
-| Tạo được worker thứ nhất rồi startup thất bại | Scope guard đóng queue và join worker đã tạo |
-| Tải đồng thời dưới TSan | Không có báo cáo data race trong những execution đã chạy |
-
-Để kiểm tra queue đầy, giữ worker bằng một gate riêng, để producer vào nhánh chờ ở lần push thứ sáu, rồi mở gate. Dùng tín hiệu từ test hoặc log ở nhánh chờ để xác nhận producer đã thực sự tới đó.
-
-### 10.4. Shutdown và lỗi
-
-Tạo **scope guard RAII trước khi khởi chạy worker đầu tiên**, sau khi đã tạo queue, vùng kết quả và container thread. Khi scope kết thúc, guard gọi `queue.close()` trước, rồi join từng worker còn `joinable()`. Coordinator cần nhả queue mutex trước khi join để worker có thể drain và thoát. Cách này xử lý cả trường hợp mới tạo được một phần worker. Destructor của `std::thread` gọi `std::terminate` nếu thread vẫn joinable. [C++ — destructor của thread](https://eel.is/c++draft/thread.thread.destr)
-
-Giữ task hữu hạn. Nếu task có thể ném exception, bắt và ghi lỗi ở biên worker. Việc đóng queue chỉ đánh thức các thread chờ queue. Producer đang chờ `recv` vẫn cần EOF, lỗi I/O hoặc deadline để thoát.
-
-### 10.5. Đo overload và ADR
-
-Giữ workload và build flags cố định, tách warm-up và đo nhiều lần bằng bản tối ưu không có TSan. Ghi số message nhận/xử lý/lỗi, max queue size, thời gian producer chờ và throughput.
-
-ADR nêu lý do chọn mô hình worker, blocking khi đầy và length prefix. Dùng số đo để giải thích trade-off và nêu điều kiện cần đổi thiết kế.
-
-## 11. Công cụ trên Linux/WSL
-
-Build source của lab hoặc project với `-g -O1 -fsanitize=thread -pthread` ở bước compile và link. Lưu stack trace của báo cáo. Một lần chạy sạch chỉ cho biết TSan không báo lỗi trong lần chạy đó. [LLVM — ThreadSanitizer](https://clang.llvm.org/docs/ThreadSanitizer.html)
-
-Nếu TSan trên WSL2/Linux dừng ngay với `unexpected memory mapping`, ghi **chưa kiểm tra được** và thử runtime mới hơn trước. Với runtime cũ bị xung đột ASLR, một workaround là tạm hạ `vm.mmap_rnd_bits` trong môi trường lab riêng, ví dụ từ 32 xuống 28 trên x86-64. Lưu giá trị ban đầu và khôi phục sau khi chạy vì đây là thiết lập ASLR cấp kernel. [Sanitizers #1716](https://github.com/google/sanitizers/issues/1716?timeline_page=1) · [Linux — mmap_rnd_bits](https://docs.kernel.org/admin-guide/sysctl/vm.html#mmap-rnd-bits)
-
-Dùng GDB cho Lab 3.3 và `strace -f -e trace=network,read,write,close,futex` khi cần đối chiếu syscall.
-
-## 12. Exit Gate 3 — 12 giờ thẩm định độc lập
-
-- [ ] **Giải thích (2h)** — Lần theo owner, invariant và predicate của một message từ socket tới worker.
-- [ ] **Sửa code (3h)** — Sửa một lỗi queue hoặc shutdown và một lỗi framer giả định `recv` đọc đủ.
-- [ ] **Dự đoán và đo (3h)** — Dự đoán khi nào producer chờ, so với kết quả đo và trình bày báo cáo TSan.
-- [ ] **Phân tích và bảo vệ quyết định (4h)** — Giải thích vòng chờ trong Lab 3.3 và bảo vệ chính sách overload dựa trên contract và số đo.
+Đạt Phase 3 khi làm được 4 việc sau:
+- [ ] **Giải thích**: phân biệt data race với race condition; vì sao `cv.wait` bắt buộc có vòng `while`; 4 điều kiện deadlock + cách phá từng điều kiện (và hạn chế của chúng); vì sao TCP cần framing.
+- [ ] **Debug**: dùng `TSan` định vị một data race hoặc `lock-order-inversion`, và dùng `GDB` (`thread apply all bt`) chỉ ra nguyên nhân treo của deadlock.
+- [ ] **Sửa code**: sửa trực tiếp một lỗi đồng bộ/shutdown trong `BoundedQueue`, một lỗi deadlock, hoặc một vòng `recv` giả định đọc đủ trong 1 lần gọi.
+- [ ] **Chạy kiểm chứng Project 3**: vượt qua đủ 4 tiêu chí ở mục 6.5 dưới `TSan` và giải thích được các quyết định thiết kế ở mục 6.4.

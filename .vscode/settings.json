@@ -1,3 +1,4 @@
 {
-    "cmake.sourceDirectory": "/home/chisikudo/system-architure/Phase_2"
+    "cmake.sourceDirectory": "/home/chisikudo/system-architure/Phase_2",
+    "remote.autoForwardPortsFallback": 0
 }
